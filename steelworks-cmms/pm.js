@@ -129,12 +129,20 @@ module.exports = function (app, h) {
 
   function toJSON(r, P) {
     const t = visitInfo(P, r.machine_id, r.level);
+    // A shutdown visit can carry its own task list (that day's part of the plan) in its note: "Tasks: a; b; c"
+    let note = r.note || '';
+    if (/^Tasks:\s*/i.test(note)) {
+      const [taskPart, ...rest] = note.split(' | ');
+      const own = taskPart.replace(/^Tasks:\s*/i, '').split(/;\s*/).map(x => x.trim()).filter(Boolean);
+      if (own.length) t.tasks = own;
+      note = rest.join(' | ').replace(/^Note:\s*/i, '');
+    }
     return {
       id: r.id, machineId: r.machine_id, machineCode: r.machine_code, machineName: r.machine_name,
       location: r.machine_location || '', group: r.machine_group || 'Uncategorised',
       dueDate: r.due_date, origDate: r.orig_date, level: r.level, levelName: LEVEL_NAME[r.level] || r.level,
       shutdownDay: r.shutdown_day || 0, status: r.status, logId: r.log_id || null,
-      doneAt: r.done_at, doneBy: r.done_by, note: r.note || '',
+      doneAt: r.done_at, doneBy: r.done_by, note,
       equipment: t.label, team: t.team, hours: t.hours, tasks: t.tasks
     };
   }
@@ -159,6 +167,22 @@ module.exports = function (app, h) {
       await dbRun(`UPDATE pm_schedule SET status = 'Done', done_at = COALESCE(done_at, NOW()) WHERE log_id = $1 AND status = 'In progress'`, [logId]);
     }
   }
+  // Keep machines.next_pm_date in step with the PM schedule: earliest open visit
+  // (overdue included), ignoring weekly checks unless a machine only has weekly ones.
+  const SYNC_NEXT_SQL = `
+    UPDATE machines m SET next_pm_date = x.d
+    FROM (
+      SELECT machine_id,
+             to_char(COALESCE(MIN(due_date) FILTER (WHERE level <> 'W'), MIN(due_date)), 'YYYY-MM-DD') AS d
+      FROM pm_schedule
+      WHERE organization_id = $1 AND status IN ('Planned','In progress')
+      GROUP BY machine_id
+    ) x
+    WHERE m.id = x.machine_id AND m.organization_id = $1 AND m.next_pm_date IS DISTINCT FROM x.d`;
+  async function syncNextPm(orgId) {
+    try { await dbRun(SYNC_NEXT_SQL, [orgId]); } catch (e) { /* never block the caller */ }
+  }
+
   async function nextPlannedDate(client, machineId) {
     const r = await client.query(
       `SELECT to_char(MIN(due_date),'YYYY-MM-DD') AS d FROM pm_schedule WHERE machine_id = $1 AND status IN ('Planned','In progress') AND due_date >= $2::date AND level <> 'W'`,
@@ -242,6 +266,7 @@ module.exports = function (app, h) {
         }
         return { templates, plans, groups, inserted, skippedExisting: good.length - inserted, removed };
       });
+      await syncNextPm(orgId);
       res.json(Object.assign({ ok: true, unmatched: Array.from(unmatched).sort() }, result));
     } catch (e) { res.status(500).json({ error: 'Import failed: ' + e.message }); }
   });
@@ -344,7 +369,7 @@ module.exports = function (app, h) {
     return { total: parseInt(r.total, 10), dueSoon: parseInt(r.due_soon, 10), overdue: parseInt(r.overdue, 10),
              overdueMachines: parseInt(r.overdue_machines, 10), machines: parseInt(r.machines, 10) };
   }
-  app.locals.pm = { ensureSchema, linkLog, syncFromLog, nextPlannedDate, summary: buildSummary, dashboardNumbers };
+  app.locals.pm = { ensureSchema, linkLog, syncFromLog, nextPlannedDate, syncNextPm, summary: buildSummary, dashboardNumbers };
 
   // ---------- shutdown ----------
   app.get('/api/pm/shutdown', requirePermission('view_machines'), async (req, res) => {
@@ -380,7 +405,7 @@ module.exports = function (app, h) {
     try {
       const row = await getRow(req);
       if (!row) return res.status(404).json({ error: 'PM visit not found' });
-      await dbRun(`UPDATE pm_schedule SET status = 'Done', done_at = NOW(), done_by = $1, note = COALESCE(NULLIF($2,''), note) WHERE id = $3`,
+      await dbRun(`UPDATE pm_schedule SET status = 'Done', done_at = NOW(), done_by = $1, note = CASE WHEN note ~* '^Tasks:' AND NULLIF($2,'') IS NOT NULL THEN split_part(note, ' | Note: ', 1) || ' | Note: ' || $2 ELSE COALESCE(NULLIF($2,''), note) END WHERE id = $3`,
         [req.session.user.name || req.session.user.username || null, String((req.body || {}).note || '').trim(), row.id]);
       res.json({ ok: true });
     } catch (e) { res.status(500).json({ error: 'Could not mark done: ' + e.message }); }
